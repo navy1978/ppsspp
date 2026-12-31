@@ -95,6 +95,19 @@ static struct {
 // via the GL command queue) and drained + realloc'd on the libretro
 // thread in retro_run()/init/shutdown — every access must hold this
 // mutex or a realloc can free the pointer mid-read on the other thread.
+#include "ppsspp_audio_stats.h"
+#include <chrono>
+#include <cstdlib>
+
+using AudioClock = std::chrono::steady_clock;
+static PpssppAudioStatsV1 audio_stats{};
+static AudioClock::time_point first_pending_audio;
+static AudioClock::time_point last_audio_push;
+
+static uint64_t audio_elapsed_us(AudioClock::time_point start, AudioClock::time_point end) {
+   return std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+}
+
 static std::mutex output_audio_buffer_mutex;
 
 // Calculated swap interval is 'stable' if the same
@@ -204,6 +217,9 @@ namespace Libretro
       output_audio_buffer.size = 0;
       output_audio_buffer.capacity = 0;
       ensure_output_audio_buffer_capacity(capacity);
+      audio_stats = {};
+      last_audio_push = {};
+      first_pending_audio = {};
    }
 
    static void free_output_audio_buffer()
@@ -218,8 +234,15 @@ namespace Libretro
    static void upload_output_audio_buffer()
    {
       std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
-      if (output_audio_buffer.data && output_audio_buffer.size > 0)
-         audio_batch_cb(output_audio_buffer.data, output_audio_buffer.size / 2);
+      if (output_audio_buffer.data && output_audio_buffer.size > 0) {
+         const auto now = AudioClock::now();
+         audio_stats.max_pending_us = std::max(audio_stats.max_pending_us,
+            audio_elapsed_us(first_pending_audio, now));
+         audio_stats.delivered_frames += audio_batch_cb(output_audio_buffer.data, output_audio_buffer.size / 2);
+         audio_stats.batch_count++;
+         audio_stats.max_callback_us = std::max(audio_stats.max_callback_us,
+            audio_elapsed_us(now, AudioClock::now()));
+      }
       output_audio_buffer.size = 0;
    }
 
@@ -1433,8 +1456,10 @@ void Libretro::GetFrameSize(unsigned *width, unsigned *height)
 		return;
 	}
    DSStretch stretch = DSStretch::Off;
-   if (gpu && PSP_CoreParameter().gpuCore == GPUCORE_SOFTWARE)
-      stretch = static_cast<SoftGPU *>(gpu)->PresentedDarkStalkersNative();
+   if (gpu && PSP_CoreParameter().gpuCore == GPUCORE_SOFTWARE) {
+      GPUCommon *renderer = gpu;
+      stretch = static_cast<SoftGPU *>(renderer)->PresentedDarkStalkersNative();
+   }
 
    if (stretch != presentedDSStretch)
    {
@@ -2198,6 +2223,14 @@ inline int16_t Clamp16(int32_t sample) {
    return sample;
 }
 
+extern "C" RETRO_API bool retro_ppsspp_audio_stats_v1(PpssppAudioStatsV1 *snapshot) {
+   if (!snapshot)
+      return false;
+   std::lock_guard<std::mutex> lock(output_audio_buffer_mutex);
+   *snapshot = audio_stats;
+   return true;
+}
+
 void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume) {
    // We ignore volume here, because it's handled by libretro presumably.
 
@@ -2216,7 +2249,18 @@ void System_AudioPushSamples(const int32_t *audio, int numSamples, float volume)
    int16_t *dst = output_audio_buffer.data + output_audio_buffer.size;
    for (int32_t i = 0; i < values; i++)
       dst[i] = Clamp16(audio[i]);
+   const auto now = AudioClock::now();
+   if (!output_audio_buffer.size)
+      first_pending_audio = now;
+   if (audio_stats.push_count)
+      audio_stats.max_push_gap_us = std::max(audio_stats.max_push_gap_us,
+         audio_elapsed_us(last_audio_push, now));
+   last_audio_push = now;
    output_audio_buffer.size += values;
+   audio_stats.produced_frames += numSamples;
+   audio_stats.push_count++;
+   audio_stats.max_pending_frames = std::max(audio_stats.max_pending_frames,
+      static_cast<uint64_t>(output_audio_buffer.size / 2));
 }
 
 void System_AudioGetDebugStats(char *buf, size_t bufSize) { if (buf) buf[0] = '\0'; }
